@@ -70,11 +70,14 @@ import (
 // output ordering so results stay deterministic regardless of which
 // worker finishes first.
 type FileSpec struct {
-	Index   int    `json:"index"`
-	URL     string `json:"url"`
-	Size    int64  `json:"size"`
-	PadSize int64  `json:"pad_size"`  // BEP-5 virtual pad bytes (zero-filled)
-	OutPath string `json:"out_path"`  // if non-empty, write file here as it streams
+	Index           int    `json:"index"`
+	URL             string `json:"url"`
+	Size            int64  `json:"size"`
+	PadSize         int64  `json:"pad_size"`         // BEP-5 virtual pad bytes (zero-filled)
+	OutPath         string `json:"out_path"`         // if non-empty, write file here as it streams
+	PiecesPath      string `json:"pieces_path"`      // atomically persist this file's piece hashes
+	CompletionPath  string `json:"completion_path"`  // marks a fully written OutPath
+	CompletionValue string `json:"completion_value"` // identity stored in CompletionPath
 }
 
 // Spec is the top-level JSON input read from stdin. PieceLength is the
@@ -88,9 +91,9 @@ type Spec struct {
 	PieceLength int        `json:"piece_length"`
 	Files       []FileSpec `json:"files"`
 	HFToken     string     `json:"hf_token,omitempty"`
-	NumWorkers  int        `json:"num_workers,omitempty"`  // default 8
-	ChunkSize   int        `json:"chunk_size,omitempty"`    // default 1 MiB
-	MaxRetries  int        `json:"max_retries,omitempty"`   // default 10
+	NumWorkers  int        `json:"num_workers,omitempty"` // default 8
+	ChunkSize   int        `json:"chunk_size,omitempty"`  // default 1 MiB
+	MaxRetries  int        `json:"max_retries,omitempty"` // default 10
 }
 
 // Result is what a worker goroutine returns. Pieces holds the raw
@@ -246,12 +249,18 @@ func run() error {
 			defer func() { <-sem }()
 
 			pieces, hashed, err := streamAndHash(file, spec, client, &totalHashed)
-			if err != nil {
-				progress <- ProgressLine{Type: "file_err", Index: idx, Msg: err.Error()}
-			} else {
-				progress <- ProgressLine{Type: "file_done", Index: idx, Bytes: hashed}
+			if err == nil && file.PiecesPath != "" {
+				err = writePiecesCache(file.PiecesPath, pieces)
 			}
-			results[idx] = Result{Index: idx, Pieces: pieces, Hashed: hashed, Err: err}
+			if err == nil && file.CompletionPath != "" {
+				err = writePiecesCache(file.CompletionPath, []byte(file.CompletionValue))
+			}
+			if err != nil {
+				progress <- ProgressLine{Type: "file_err", Index: file.Index, Msg: err.Error()}
+			} else {
+				progress <- ProgressLine{Type: "file_done", Index: file.Index, Bytes: hashed}
+			}
+			results[idx] = Result{Index: file.Index, Pieces: pieces, Hashed: hashed, Err: err}
 		}(i, f)
 	}
 	wg.Wait()
@@ -288,6 +297,32 @@ func run() error {
 	}
 	fmt.Fprintf(os.Stderr, `{"type":"done","bytes":%d,"hashed":%d,"elapsed":%q,"rate":%q}`+"\n",
 		final, final, elapsed.String(), fmt.Sprintf("%.1f MB/s", rate/1e6))
+	return nil
+}
+
+// writePiecesCache makes one completed file durable before the rest of the
+// batch finishes. Rename keeps interrupted writes from looking reusable.
+func writePiecesCache(path string, pieces []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return fmt.Errorf("mkdir for piece cache %s: %w", path, err)
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return fmt.Errorf("create piece cache %s: %w", path, err)
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+
+	if _, err := tmp.Write(pieces); err != nil {
+		tmp.Close()
+		return fmt.Errorf("write piece cache %s: %w", path, err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close piece cache %s: %w", path, err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return fmt.Errorf("publish piece cache %s: %w", path, err)
+	}
 	return nil
 }
 

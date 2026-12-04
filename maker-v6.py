@@ -12,12 +12,14 @@ the Nostr relay network (kind 30099 listing events, see
 `post-torr-nostr-j.py`) and that the `waifu-magnet` viewer renders as cards.
 
 maker-v6 is the STREAMING builder. Unlike the disk-based `maker-v3.py` /
-`maker-v5.py`, v6 touches NO disk for model data: every file is streamed
+`maker-v5.py`, v6 touches NO disk for model data by default: every file is streamed
 over HTTP straight into the companion Go binary `hf-piece-hasher/main.go`,
 which feeds the bytes into a rolling SHA1 piece buffer, appends the
 virtual BEP-5 padding zeros, and writes the raw 20-byte piece digests to
 stdout in file order. Python reads those digests, builds the info dict,
-bencodes it, and writes only the .torrent + manifest to ./queue/.
+bencodes it, and writes only the .torrent + manifest to ./queue/. Small
+per-file piece-hash checkpoints are kept in ./.maker-v6-cache so an
+interrupted build can skip files that were already completed.
 
 Use v6 when:
   - You want a .torrent without downloading 100+ GiB to disk.
@@ -68,7 +70,9 @@ FLAGS
   --chunk-size B     read chunk size (default 1 MiB)
   --max-retries N    per-file resume retries (default 10)
   --hasher-bin PATH  path to the Go binary (default ./hf-piece-hasher)
-  --no-write          (removed — no-write is now the default)
+  --cache-dir DIR    persistent per-file piece-hash cache used to resume builds
+                     (default ./.maker-v6-cache)
+--no-write          (removed — no-write is now the default)
   --write-dir DIR     write the streamed files to DIR (opt-in; default OFF)
   --mask GLOB         repeatable basename glob to include (default all)
   --redirector-host   redirector host for the CNAME/N@ webseeds
@@ -106,10 +110,12 @@ PIPELINE
        c. Repo-name / HF-tag heuristics (classify_repo) -> fallback.
        d. None of the above -> quant_type=None, file_class from
           classify_repo (base / fine tune).
-  5. Stream+hash: spawn ./hf-piece-hasher with a JSON spec on stdin.
+  5. Stream+hash: reuse valid per-file checkpoints, then spawn
+     ./hf-piece-hasher with a JSON spec containing only missing files.
      The Go binary opens N parallel HTTP streams, feeds each chunk into a
      rolling piece-buffer, appends virtual BEP-5 pad bytes, and writes the
-     raw 20-byte SHA1 digests to stdout in file order. No disk I/O anywhere.
+     raw 20-byte SHA1 digests to stdout in file order. Each completed file's
+     small digest list is atomically checkpointed before the batch finishes.
   6. Write .torrent + manifest to ./queue/ for the Nostr publisher.
 
 STANDALONE
@@ -202,6 +208,7 @@ REDIRECTOR_CNAME_COUNT = 2
 REDIRECTOR_USERINFO_COUNT = 4
 
 _PAD_SIZES_PATH = "pad-sizes.json"
+_PIECE_CACHE_VERSION = 1
 
 # Default path to the Go hashing binary. Resolved relative to this script
 # so it works from any cwd. Override with --hasher-bin.
@@ -809,9 +816,135 @@ def all_webseeds_multibranch(org, repo, infohash, redirector_host):
 # Go hasher invocation
 # ---------------------------------------------------------------------------
 
+def _piece_cache_path(cache_dir, org, repo, file_entry, piece_length,
+                      pad_size):
+    """Return a content-identity path for one file's piece hashes."""
+    identity = {
+        "version": _PIECE_CACHE_VERSION,
+        "repo_id": f"{org}/{repo}",
+        "commit_sha": file_entry.commit_sha,
+        "path": file_entry.path,
+        "size": file_entry.size,
+        "lfs_sha256": file_entry.lfs_sha256,
+        "blob_id": file_entry.blob_id,
+        "piece_length": piece_length,
+        "pad_size": pad_size,
+    }
+    encoded = json.dumps(
+        identity, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    key = hashlib.sha256(encoded).hexdigest()
+    return (Path(cache_dir).resolve() / safe_slug(org) / safe_slug(repo)
+            / f"{key}.pieces")
+
+
+def _read_piece_cache(path, expected_size):
+    """Read a complete cache entry, rejecting truncated/stale files."""
+    try:
+        if not path.is_file() or path.stat().st_size != expected_size:
+            return None
+        data = path.read_bytes()
+    except OSError:
+        return None
+    return data if len(data) == expected_size else None
+
+
+def _write_piece_cache(path, pieces):
+    """Atomically persist one file's piece hashes."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.tmp-{os.getpid()}")
+    try:
+        tmp.write_bytes(pieces)
+        os.replace(tmp, path)
+    finally:
+        try:
+            tmp.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def _download_marker_path(cache_path):
+    return cache_path.with_suffix(".downloaded")
+
+
+def _download_marker_value(output_path):
+    return str(output_path.resolve()).encode("utf-8")
+
+
+def _download_marker_matches(cache_path, output_path):
+    marker = _read_piece_cache(
+        _download_marker_path(cache_path),
+        len(_download_marker_value(output_path)),
+    )
+    return marker == _download_marker_value(output_path)
+
+
+def _hash_local_file(path, file_entry, pad_size, piece_length,
+                     chunk_size):
+    """Hash a complete --write-dir file and verify its HF object digest."""
+    if not path.is_file() or path.stat().st_size != file_entry.size:
+        return None, "local file is missing or has the wrong size"
+
+    pieces = bytearray()
+    piece_hasher = hashlib.sha1()
+    piece_bytes = 0
+    lfs_hasher = hashlib.sha256() if file_entry.lfs_sha256 else None
+    blob_hasher = None
+    if not lfs_hasher and file_entry.blob_id:
+        blob_hasher = hashlib.sha1()
+        blob_hasher.update(f"blob {file_entry.size}\0".encode("ascii"))
+
+    def consume(data):
+        nonlocal piece_hasher, piece_bytes
+        view = memoryview(data)
+        while view:
+            take = min(piece_length - piece_bytes, len(view))
+            piece_hasher.update(view[:take])
+            piece_bytes += take
+            view = view[take:]
+            if piece_bytes == piece_length:
+                pieces.extend(piece_hasher.digest())
+                piece_hasher = hashlib.sha1()
+                piece_bytes = 0
+
+    effective_chunk_size = chunk_size if chunk_size > 0 else 1 << 20
+    try:
+        with open(path, "rb") as local_file:
+            while True:
+                chunk = local_file.read(effective_chunk_size)
+                if not chunk:
+                    break
+                if lfs_hasher:
+                    lfs_hasher.update(chunk)
+                if blob_hasher:
+                    blob_hasher.update(chunk)
+                consume(chunk)
+    except OSError as exc:
+        return None, f"could not read local file: {exc}"
+
+    if lfs_hasher:
+        actual = lfs_hasher.hexdigest()
+        if actual.lower() != file_entry.lfs_sha256.lower():
+            return None, "local file SHA-256 does not match HuggingFace"
+    elif blob_hasher:
+        actual = blob_hasher.hexdigest()
+        if actual.lower() != file_entry.blob_id.lower():
+            return None, "local Git blob hash does not match HuggingFace"
+
+    zero_chunk = b"\0" * min(effective_chunk_size, 1 << 20)
+    remaining_pad = pad_size
+    while remaining_pad:
+        take = min(remaining_pad, len(zero_chunk))
+        consume(zero_chunk[:take])
+        remaining_pad -= take
+    if piece_bytes:
+        pieces.extend(piece_hasher.digest())
+    return bytes(pieces), None
+
+
 def run_go_hasher(matched, pads, piece_length, hasher_bin, num_workers,
                   chunk_size, max_retries, hf_token, origin, org, repo,
-                  write_dir=None):
+                  write_dir=None, cache_dir=None):
     """Spawn the Go hf-piece-hasher binary with a JSON spec on stdin.
 
     Reads progress JSON lines from stderr and the raw 20-byte piece
@@ -826,19 +959,83 @@ def run_go_hasher(matched, pads, piece_length, hasher_bin, num_workers,
     v5's prog_loop style:
       stream: 45.2% 2.3GB/5.1GB 632.0 MB/s  |  files: 18/24 done
     """
-    spec_files = []
+    cache_dir = Path(cache_dir or "./.maker-v6-cache")
+    cache_paths = []
+    marker_paths = []
+    expected_sizes = []
+    cached_pieces = [None] * len(matched)
+    output_paths = []
+
     for i, f in enumerate(matched):
+        expected_size = _piece_count_for_file(
+            f.size, pads[i][1], piece_length) * 20
+        cache_path = _piece_cache_path(
+            cache_dir, org, repo, f, piece_length, pads[i][1])
+        output_path = (Path(write_dir) / repo / "resolve" / f.commit_sha
+                       / f.path) if write_dir else None
+        cache_paths.append(cache_path)
+        marker_paths.append(_download_marker_path(cache_path))
+        expected_sizes.append(expected_size)
+        output_paths.append(output_path)
+
+        pieces = _read_piece_cache(cache_path, expected_size)
+        output_exists = (output_path is not None
+                         and output_path.is_file()
+                         and output_path.stat().st_size == f.size)
+        output_ready = (output_path is None or
+                        (output_exists and _download_marker_matches(
+                            cache_path, output_path)))
+        if pieces is not None and output_ready:
+            cached_pieces[i] = pieces
+            continue
+
+        if output_path is not None and output_exists:
+            cprint(C.DIM, f"  local hash: {f.path}")
+            pieces, local_error = _hash_local_file(
+                output_path, f, pads[i][1], piece_length, chunk_size)
+            if local_error is None:
+                _write_piece_cache(cache_path, pieces)
+                _write_piece_cache(
+                    marker_paths[i], _download_marker_value(output_path))
+                cached_pieces[i] = pieces
+            else:
+                cprint(C.YELLOW, f"  [resume] {f.path}: {local_error}; "
+                       "downloading again")
+
+    completed = sum(piece is not None for piece in cached_pieces)
+    if completed:
+        cprint(C.GREEN, f"  resume: {completed}/{len(matched)} file(s) "
+               "already downloaded/calculated")
+
+    spec_files = []
+    pending_indices = []
+    for i, f in enumerate(matched):
+        if cached_pieces[i] is not None:
+            continue
         url = f"{origin}/{org}/{repo}/resolve/{f.commit_sha}/{f.path}"
         entry = {
             "index": i,
             "url": url,
             "size": f.size,
             "pad_size": pads[i][1],
+            "pieces_path": str(cache_paths[i]),
         }
-        if write_dir:
-            entry["out_path"] = str(Path(write_dir) / repo / "resolve"
-                                    / f.commit_sha / f.path)
+        if output_paths[i] is not None:
+            entry["out_path"] = str(output_paths[i])
+            entry["completion_path"] = str(marker_paths[i])
+            entry["completion_value"] = _download_marker_value(
+                output_paths[i]).decode("utf-8")
+            try:
+                marker_paths[i].unlink()
+            except FileNotFoundError:
+                pass
         spec_files.append(entry)
+        pending_indices.append(i)
+
+    if not pending_indices:
+        cprint(C.GREEN, "  resume: all files already complete")
+        return b"".join(cached_pieces), None
+
     if write_dir and spec_files:
         cprint(C.DIM, f"  spec[0].out_path = {spec_files[0].get('out_path', '<MISSING>')}")
     elif not write_dir:
@@ -853,9 +1050,13 @@ def run_go_hasher(matched, pads, piece_length, hasher_bin, num_workers,
     if hf_token:
         spec["hf_token"] = hf_token
 
-    total_size = sum(f.size + pads[i][1] for i, f in enumerate(matched))
+    total_size = sum(f.size for f in matched)
+    completed_size = sum(
+        f.size for i, f in enumerate(matched)
+        if cached_pieces[i] is not None
+    )
     total_files = len(matched)
-    files_done = [False] * total_files
+    files_done = [piece is not None for piece in cached_pieces]
 
     proc = subprocess.Popen(
         [hasher_bin],
@@ -867,9 +1068,7 @@ def run_go_hasher(matched, pads, piece_length, hasher_bin, num_workers,
     proc.stdin.write(json.dumps(spec).encode())
     proc.stdin.close()
 
-    pieces = bytearray()
     err_lines = []
-    files_completed = 0
 
     # Read stderr line by line for progress, read stdout in a separate
     # thread so it doesn't block on stderr. The Go binary writes pieces
@@ -900,7 +1099,7 @@ def run_go_hasher(matched, pads, piece_length, hasher_bin, num_workers,
             continue
         etype = ev.get("type")
         if etype == "progress":
-            cur = ev.get("bytes", 0)
+            cur = completed_size + ev.get("bytes", 0)
             rate_str = ev.get("rate", "")
             pct = 100.0 * cur / total_size if total_size else 0
             done = sum(1 for d in files_done if d)
@@ -918,7 +1117,7 @@ def run_go_hasher(matched, pads, piece_length, hasher_bin, num_workers,
             cprint(C.RED, f"\n  [file {idx}] {msg}")
             err_lines.append(f"file {idx}: {msg}")
         elif etype == "done":
-            cur = ev.get("bytes", 0)
+            cur = completed_size + ev.get("bytes", 0)
             elapsed = ev.get("elapsed", "?")
             rate_str = ev.get("rate", "?")
             cprint(C.GREEN, f"\r\x1b[K  streamed + hashed {_human_size(cur)} "
@@ -934,14 +1133,26 @@ def run_go_hasher(matched, pads, piece_length, hasher_bin, num_workers,
         return None, (f"hasher exited {proc.returncode}: "
                       + "; ".join(err_lines[-3:]))
 
-    pieces = bytes(stdout_buf)
-    expected = sum(_piece_count_for_file(f.size, pads[i][1], piece_length)
-                   for i, f in enumerate(matched)) * 20
-    if len(pieces) != expected:
-        return None, (f"piece count mismatch: got {len(pieces)} bytes "
-                      f"({len(pieces)//20} pieces), expected {expected} bytes "
+    pending_pieces = bytes(stdout_buf)
+    expected = sum(expected_sizes[i] for i in pending_indices)
+    if len(pending_pieces) != expected:
+        return None, (f"piece count mismatch: got {len(pending_pieces)} bytes "
+                      f"({len(pending_pieces)//20} pieces), expected {expected} bytes "
                       f"({expected//20} pieces)")
-    return pieces, None
+
+    # New hashers persist each completed file immediately. Splitting stdout
+    # here keeps successful builds compatible with an older binary too.
+    offset = 0
+    for i in pending_indices:
+        end = offset + expected_sizes[i]
+        pieces = _read_piece_cache(cache_paths[i], expected_sizes[i])
+        if pieces is None:
+            pieces = pending_pieces[offset:end]
+            _write_piece_cache(cache_paths[i], pieces)
+        cached_pieces[i] = pieces
+        offset = end
+
+    return b"".join(cached_pieces), None
 
 
 def _piece_count_for_file(file_size, pad_size, piece_length):
@@ -978,6 +1189,9 @@ def main():
                    help="per-file resume retries (default: 10)")
     p.add_argument("--piece-length", type=int, default=None,
                    help="piece length in bytes (default: auto)")
+    p.add_argument("--cache-dir", default="./.maker-v6-cache",
+                   help="persistent per-file piece-hash cache used to resume "
+                        "builds (default: ./.maker-v6-cache)")
     p.add_argument("--no-manifest", action="store_true",
                    help="skip writing manifest to ./queue/")
     p.add_argument("--mask", action="append", default=None, metavar="GLOB",
@@ -1178,7 +1392,7 @@ def main():
         pieces, err = run_go_hasher(
             matched, pads, pl, args.hasher_bin, args.num_workers,
             args.chunk_size, args.max_retries, hf_token, origin, org, repo,
-            write_dir=write_dir)
+            write_dir=write_dir, cache_dir=args.cache_dir)
     except KeyboardInterrupt:
         cprint(C.YELLOW, "\n  interrupted")
         return 130
