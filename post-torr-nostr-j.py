@@ -95,6 +95,15 @@ except ImportError:
     nostr_sdk = None
     _NOSTR_SDK_AVAILABLE = False
 
+
+def _finalize_event(builder, keys):
+    """Sign an event builder with the nostr-sdk 0.44 or 0.45 API."""
+    if hasattr(builder, "finalize"):
+        return builder.finalize(keys)
+    else:
+        return builder.sign_with_keys(keys)
+
+
 # ---------------------------------------------------------------------------
 # CONFIG
 # ---------------------------------------------------------------------------
@@ -214,7 +223,6 @@ async def make_blossom_auth(nsec, sha256_hex, size):
     Minimal tags: t=upload, expiration, x=<sha256>, size=<bytes>.
     The `server` tag is omitted (nostr.download rejects it)."""
     keys = nostr_sdk.Keys.parse(nsec)
-    signer = nostr_sdk.NostrSigner.keys(keys)
     builder = nostr_sdk.EventBuilder(nostr_sdk.Kind(BLOSSOM_AUTH_KIND), "")
     expiration = str(int(time.time()) + AUTH_EXPIRY_SECONDS)
     tags = [
@@ -224,7 +232,7 @@ async def make_blossom_auth(nsec, sha256_hex, size):
         nostr_sdk.Tag.parse(["size", str(size)]),
     ]
     builder = builder.tags(tags)
-    return await builder.sign(signer)
+    return _finalize_event(builder, keys)
 
 
 def upload_to_blossom(server, torrent_bytes, auth_event):
@@ -344,7 +352,6 @@ async def sign_listing_event(nsec, job, blossom_urls, torrent_sha256, torrent_si
         version*       = HF revision (e.g. main)
     """
     keys = nostr_sdk.Keys.parse(nsec)
-    signer = nostr_sdk.NostrSigner.keys(keys)
     builder = nostr_sdk.EventBuilder(nostr_sdk.Kind(TORRENT_KIND), "")
 
     tags = [
@@ -398,7 +405,7 @@ async def sign_listing_event(nsec, job, blossom_urls, torrent_sha256, torrent_si
 
     builder = builder.tags(tags)
     try:
-        return await builder.sign(signer)
+        return _finalize_event(builder, keys)
     except Exception as e:
         print(f"[nostr] signing failed: {e}", file=sys.stderr)
         return None

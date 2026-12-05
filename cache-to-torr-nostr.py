@@ -143,6 +143,15 @@ except ImportError:
     nostr_sdk = None
     _NOSTR_SDK_AVAILABLE = False
 
+
+def _finalize_event(builder, keys):
+    """Sign an event builder with the nostr-sdk 0.44 or 0.45 API."""
+    if hasattr(builder, "finalize"):
+        return builder.finalize(keys)
+    else:
+        return builder.sign_with_keys(keys)
+
+
 try:
     from huggingface_hub import HfApi
     from huggingface_hub.hf_api import RepoFile
@@ -705,7 +714,6 @@ def get_nsec():
 
 async def make_blossom_auth(nsec, sha256_hex, size):
     keys = nostr_sdk.Keys.parse(nsec)
-    signer = nostr_sdk.NostrSigner.keys(keys)
     builder = nostr_sdk.EventBuilder(nostr_sdk.Kind(BLOSSOM_AUTH_KIND), "")
     expiration = str(int(time.time()) + AUTH_EXPIRY_SECONDS)
     tags = [
@@ -715,7 +723,7 @@ async def make_blossom_auth(nsec, sha256_hex, size):
         nostr_sdk.Tag.parse(["size", str(size)]),
     ]
     builder = builder.tags(tags)
-    return await builder.sign(signer)
+    return _finalize_event(builder, keys)
 
 
 def upload_to_blossom(server, torrent_bytes, auth_event):
@@ -780,7 +788,6 @@ async def sign_listing_event(nsec, job, blossom_urls, torrent_sha256,
                               torrent_size, hf_match, offline_mode,
                               pow_seconds=POW_DEFAULT_SECONDS):
     keys = nostr_sdk.Keys.parse(nsec)
-    signer = nostr_sdk.NostrSigner.keys(keys)
     pubkey_hex = keys.public_key().to_hex()
     content = ""
 
@@ -868,7 +875,7 @@ async def sign_listing_event(nsec, job, blossom_urls, torrent_sha256,
                .tags(tags)
                .custom_created_at(nostr_sdk.Timestamp.from_secs(created_at)))
     try:
-        return await builder.sign(signer)
+        return _finalize_event(builder, keys)
     except Exception as e:
         cprint(C.RED, f"  [nostr] signing failed: {e}")
         return None
